@@ -9,6 +9,51 @@ var LS = G.LS, esc = G.esc, nl2br = G.nl2br, DB = G.DB, C = G.C, TTS = G.TTS,
 /* 後端代理：金鑰由 Cloudflare Worker 保管，前端不放任何金鑰 */
 var XZ_ENDPOINT = 'https://xiaozhi-proxy.spch321.workers.dev';
 var XZ_MODEL = 'claude-sonnet-4-6';
+var STREAM_OK = typeof ReadableStream === 'function' && typeof TextDecoder === 'function' && typeof Response !== 'undefined' && !!Response.prototype && ('body' in Response.prototype) && typeof AbortController === 'function' && typeof fetch === 'function';
+var CHAT_AC = null, CHAT_GONE = false;
+try { window.addEventListener('pagehide', function () { CHAT_GONE = true; try { if (CHAT_AC) { CHAT_AC.abort(); } } catch (e) {} }); window.addEventListener('pageshow', function () { CHAT_GONE = false; }); } catch (e) {}
+function readSSE(res, onDelta, idleMs, ac) {
+  var rd = res.body.getReader(), dec = new TextDecoder('utf-8'), buf = '', out = '', stop = '', err = '', cut = false, idle = 0, fin = false;
+  function arm() { clearTimeout(idle); idle = setTimeout(function () { cut = true; try { ac.abort(); } catch (e) {} }, idleMs); }
+  function eat(blk) {
+    blk.split(/\r?\n/).forEach(function (line) {
+      if (line.indexOf('data:') !== 0) { return; }
+      var j; try { j = JSON.parse(line.slice(5).replace(/^\s+/, '')); } catch (e) { return; } if (!j) { return; }
+      if (j.type === 'content_block_delta' && j.delta && j.delta.type === 'text_delta' && j.delta.text) { out += j.delta.text; try { onDelta(out); } catch (e) {} }
+      else if (j.type === 'message_delta' && j.delta && j.delta.stop_reason) { stop = j.delta.stop_reason; fin = true; }
+      else if (j.type === 'message_stop') { fin = true; }
+      else if (j.type === 'error') { err = (j.error && j.error.message) || 'stream error'; }
+    });
+  }
+  arm();
+  function pump() {
+    return rd.read().then(function (x) {
+      if (x.done) { return; }
+      arm(); buf += dec.decode(x.value, { stream: true });
+      var k; while ((k = buf.search(/\r?\n\r?\n/)) >= 0) { var blk = buf.slice(0, k); buf = buf.slice(k).replace(/^\r?\n\r?\n/, ''); eat(blk); }
+      return pump();
+    });
+  }
+  return pump().then(function () { if (buf.replace(/\s+/g, '')) { eat(buf); } }, function () { cut = true; }).then(function () { clearTimeout(idle); if (out && !fin) { cut = true; } return { out: out, stop: stop, err: err, cut: cut }; });   /* 沒收到結尾事件就斷了：當作被截斷 */
+}
+
+/* 邊收邊顯示：第一個字到才整頁重畫一次，之後只更新這一則的內文（約每 0.1 秒）；串流中不顯示操作列與追問 */
+function liveFeed(m0) {
+  var f = { m: m0 || null, tmr: 0, got: false };
+  f.put = function (full) {
+    f.got = true;
+    if (!f.m) { f.m = { role: 'assistant', text: full, live: true }; chat.msgs.push(f.m); draw(); liveScroll(); return; }
+    var first = !f.m.live; f.m.text = full; f.m.live = true;
+    if (first) { draw(); liveScroll(); return; }
+    if (!f.tmr) f.tmr = setTimeout(function () { f.tmr = 0; var e = document.getElementById('xz-live'); if (e && f.m) e.innerHTML = fmt(f.m.text); }, 100);
+  };
+  f.end = function () { clearTimeout(f.tmr); f.tmr = 0; if (f.m) delete f.m.live; };
+  return f;
+}
+function liveScroll() {
+  var e = document.getElementById('xz-live'), s = document.getElementById('xz-msgs');
+  if (e && s) { try { s.scrollTop += e.getBoundingClientRect().top - s.getBoundingClientRect().top - 8; } catch (x) {} }
+}
 
 var chat = { open: false, msgs: [], busy: false, favView: false, topic: -1, pid: '', anon: true };
 /* gx1103：回答長度、字級、全螢幕（存在本機） */
@@ -520,13 +565,33 @@ function personCtx() {
 function sysPrompt() { return baseSystem() + personCtx() + XZ2.sysExtra(); }
 
 /* ---------------- 呼叫 ---------------- */
-async function fetchOnce(msgs, ctrl) {
-  var res = await fetch(XZ_ENDPOINT, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    signal: ctrl ? ctrl.signal : undefined,
-    body: JSON.stringify({ model: XZ_MODEL, max_tokens: XZ2.maxTokens(), system: sysPrompt(), messages: msgs })
-  });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+/* 串流（-st1205）：onPart 有給且瀏覽器支援才帶 stream:true；Worker 回 JSON 就照舊。onSse：確定開始串流時通知（呼叫端取消整體逾時）。 */
+async function fetchOnce(msgs, ctrl, onPart, onSse) {
+  var live = !!onPart && STREAM_OK, ac = null;
+  var body = { model: XZ_MODEL, max_tokens: XZ2.maxTokens(), system: sysPrompt(), messages: msgs };
+  if (live) {
+    body.stream = true; ac = new AbortController(); CHAT_AC = ac;
+    if (ctrl) { if (ctrl.signal.aborted) ac.abort(); else ctrl.signal.addEventListener('abort', function () { try { ac.abort(); } catch (e) {} }); }
+  }
+  var res;
+  try {
+    res = await fetch(XZ_ENDPOINT, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      signal: live ? ac.signal : (ctrl ? ctrl.signal : undefined),
+      body: JSON.stringify(body)
+    });
+  } catch (e) { CHAT_AC = null; throw e; }
+  if (!res.ok) { CHAT_AC = null; throw new Error('HTTP ' + res.status); }
+  var ct = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
+  if (live && /text\/event-stream/i.test(ct) && res.body && res.body.getReader) {
+    if (onSse) { try { onSse(); } catch (e) {} }   /* 已經開始收字：改由「閒置 30 秒」把關 */
+    var g = await readSSE(res, onPart, 30000, ac); CHAT_AC = null;
+    if (CHAT_GONE) throw new Error('abort');
+    var o = String(g.out || '').replace(/^\s+|\s+$/g, '');
+    if (!o) return fetchOnce(msgs, ctrl);   /* 空串流：改用非串流再試一次 */
+    return { t: o, sr: (g.cut || g.err) ? 'max_tokens' : (g.stop || '') };   /* 中途斷線：當作被截斷，交給「接著寫完」 */
+  }
+  CHAT_AC = null;
   var data = await res.json();
   return { t: (data.content || []).filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('\n').trim(), sr: data.stop_reason };
 }
@@ -534,11 +599,13 @@ async function contLast() {
   var m = chat.msgs[chat.msgs.length - 1];
   if (!m || m.role !== 'assistant' || chat.busy) return;
   chat.busy = true; draw(); toBottom();
+  var lf = liveFeed(m), t0 = m.text;
   try {
     var base = chat.msgs.filter(function (x) { return !x.crisis; }).map(function (x) { return { role: x.role, content: x.text }; });
-    var r = await fetchOnce(base.concat([{ role: 'user', content: XZ_CONT }]));
-    m.text += r.t; m.cut = r.sr === 'max_tokens';
-  } catch (e) { toast(XL('小智暫時連不上線，請稍後再試', 'Xiaozhi cannot connect right now')); }
+    var r = await fetchOnce(base.concat([{ role: 'user', content: XZ_CONT }]), null, STREAM_OK ? function (t) { lf.put(t0 + t); } : null);
+    m.text = t0 + r.t; m.cut = r.sr === 'max_tokens';
+  } catch (e) { if (lf.got) { m.text = lf.m.text; m.cut = true; } toast(XL('小智暫時連不上線，請稍後再試', 'Xiaozhi cannot connect right now')); }
+  lf.end();
   chat.busy = false; draw(); toBottom();
 }
 async function call() {
@@ -549,22 +616,27 @@ async function call() {
   }
   var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
   var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 40000) : null;
+  var lf = liveFeed(null), clearT = function () { if (timer) { clearTimeout(timer); timer = null; } };
   try {
     var base = chat.msgs.filter(function (m) { return !m.crisis; }).map(function (m) { return { role: m.role, content: m.text }; });
-    var r1 = await fetchOnce(base, ctrl), text = r1.t, sr = r1.sr, more = 0;
+    var r1 = await fetchOnce(base, ctrl, STREAM_OK ? function (t) { lf.put(t); } : null, clearT), text = r1.t, sr = r1.sr, more = 0;
     while (sr === 'max_tokens' && text && more < 4) {
       more++;
       if (timer) clearTimeout(timer);
       timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 40000) : null;
-      var rn = await fetchOnce(base.concat([{ role: 'assistant', content: text }, { role: 'user', content: XZ_CONT }]), ctrl);
+      var pre = text;
+      var rn = await fetchOnce(base.concat([{ role: 'assistant', content: text }, { role: 'user', content: XZ_CONT }]), ctrl, STREAM_OK ? function (t) { lf.put(XZ2.join(pre, t)); } : null, clearT);
       text = XZ2.join(text, rn.t); sr = rn.sr;
     }
     if (!text) text = '小智一時想不出合適的話，但神的話永不落空。要不要換個方式再問一次？';
-    chat.msgs.push({ role: 'assistant', text: text, cut: sr === 'max_tokens' });
+    if (lf.m) { lf.end(); lf.m.text = text; lf.m.cut = sr === 'max_tokens'; }
+    else chat.msgs.push({ role: 'assistant', text: text, cut: sr === 'max_tokens' });
   } catch (e) {
+    if (lf.m && lf.m.text) { lf.end(); lf.m.cut = true; toast(XL('連線中斷，已保留收到的部分，可按「繼續寫完」', 'Connection lost. The part received is kept; tap Continue.')); } else {
     var aborted = e && e.name === 'AbortError';
     chat.msgs.push({ role: 'assistant', text: (aborted ? '小智等候得有點久，先暫停一下 🙏 請稍後再試。' : '小智暫時連不上線，請稍後再試 🙏') + '\n別忘了——使人重生的是聖靈，不是我們。你現在就可以為他禱告一分鐘。' });
-  } finally { if (timer) clearTimeout(timer); }
+    }
+  } finally { if (timer) clearTimeout(timer); lf.end(); }
   chat.busy = false; draw(); toBottom();
 }
 
@@ -661,6 +733,7 @@ function draw() {
         } else {
           var q = (i > 0 && chat.msgs[i - 1] && chat.msgs[i - 1].role === 'user') ? chat.msgs[i - 1].text : '';
           var on = isFav(q, m.text);
+          if (m.live) { body += '<div class="xz-msg"><div class="xz-bub" id="xz-live">' + fmt(m.text) + '</div></div>'; return; }
           if (m.col) {
             var sm = String(m.text || '').replace(/\s+/g, ' ');
             body += '<div class="xz-msg"><div class="xz-bub xz-colb"><span class="xz-sum">' + esc(sm.length > 48 ? sm.slice(0, 48) + '…' : sm) + '</span>'
@@ -678,7 +751,7 @@ function draw() {
             + '</div></div></div>';
         }
       });
-      if (chat.busy) body += '<div class="xz-msg"><div class="xz-bub xz-typing"><span></span><span></span><span></span></div></div>';
+      if (chat.busy && !(chat.msgs.length && chat.msgs[chat.msgs.length - 1].live)) body += '<div class="xz-msg"><div class="xz-bub xz-typing"><span></span><span></span><span></span></div></div>';
       body += fuHTML();
       if (!chat.msgs.length) {
         body += '<div class="xz-lb">先從這裡開始</div><div class="xz-quicks">'
