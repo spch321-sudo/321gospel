@@ -2031,11 +2031,16 @@ XZM.preset.mini = function (o) {
     /* 逐句 azure 引擎（比照 xzm_mix2 的 speakEngine：同一個 audio、點擊當下解鎖、預抓 2 句、失敗重試 2 次、仍失敗改內建語音） */
     var E = { my: 0, on: false, cur: -1, a: null, url: null };
     function audio() {
-      if (!E.a) { E.a = new Audio(); E.a.preload = 'auto'; try { E.a.playsInline = true; E.a.setAttribute('playsinline', ''); } catch (e) { } }
+      if (!E.a) { E.a = new Audio(); E.a.preload = 'auto'; applyRate(E.a); try { E.a.playsInline = true; E.a.setAttribute('playsinline', ''); } catch (e) { } }
       return E.a;
     }
     function voice() { return g(function () { return GXR_BR.voice(); }, SAFE) || SAFE; }
     function rate() { var r = +g(function () { return G().S.ttsRate; }, 0.95) || 0.95, pct = Math.round((r - 1) * 100); return (pct >= 0 ? '+' : '') + pct + '%'; }
+    /* sp1222：雲端一律 +0% 合成；快慢由 playbackRate 調整（倍率由 rate() 解析，音調不變） */
+    function applyRate(a) {
+      try { var p = parseFloat(rate()), f = 1 + (isFinite(p) ? p : 0) / 100; if (!(f > 0)) f = 1; a.defaultPlaybackRate = f; a.playbackRate = f; a.preservesPitch = true; a.webkitPreservesPitch = true; a.mozPreservesPitch = true; } catch (e) { }
+    }
+    window.__xzmRateSync = function () { try { if (E.a) applyRate(E.a); } catch (e) { } };
     function human() { return g(function () { return G().LS.get('rvOn', true) !== false; }, true) && navigator.onLine !== false; }
     function nativeSay(text, done) {
       try {
@@ -2047,7 +2052,7 @@ XZM.preset.mini = function (o) {
       } catch (e) { done(); }
     }
     function fetchBlob(text, ok, bad) {
-      fetch(EP, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice: voice(), rate: rate(), sil: 140, silc: 140, sile: 260, text: text }) })
+      fetch(EP, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice: voice(), rate: '+0%', sil: 140, silc: 140, sile: 260, text: text }) })
         .then(function (r) { if (!r.ok) throw new Error('TTS ' + r.status); return r.blob(); }).then(ok, bad);
     }
     function stopMine() {
@@ -2111,6 +2116,7 @@ XZM.preset.mini = function (o) {
           E.url = URL.createObjectURL(b);
           au.onended = function () { if (still()) playAt(k + 1); };
           au.onerror = function () { if (still()) playAt(k + 1); };
+          applyRate(au);   /* sp1222：設 src 之前套語速 */
           au.src = E.url;
           var p = au.play(); if (p && p['catch']) p['catch'](function () { if (still()) playAt(k + 1); });
         }

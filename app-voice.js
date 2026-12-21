@@ -52,6 +52,20 @@
     var pct = Math.round((r - 1) * 100);
     return (pct >= 0 ? '+' : '') + pct + '%';
   }
+  /* sp1222：真人語音一律以正常語速（+0%）向雲端合成，同一句話不論語速共用一份錄音與快取；
+     快慢改由本機 playbackRate 調整（音調不變）。倍率由 rateAttr() 解析，不硬編。 */
+  function applyRate(a) {
+    try {
+      var p = parseFloat(rateAttr()), f = 1 + (isFinite(p) ? p : 0) / 100; if (!(f > 0)) f = 1;
+      a.defaultPlaybackRate = f; a.playbackRate = f;
+      a.preservesPitch = true; a.webkitPreservesPitch = true; a.mozPreservesPitch = true;
+    } catch (e) {}
+  }
+  /* 使用者改語速：立刻套到播放中的元素；看門狗依新語速重新估時（下一次 timeupdate 就會重算） */
+  function rateSync() {
+    try { if (rv.audio) applyRate(rv.audio); } catch (e) {}
+    try { if (typeof window.__xzmRateSync === 'function') window.__xzmRateSync(); } catch (e) {}
+  }
 
   var origSpeak = TTS.speak.bind(TTS);
   var origStop = TTS.stop.bind(TTS);
@@ -61,7 +75,7 @@
 
   function audio() {
     if (!rv.audio) {
-      rv.audio = new Audio(); rv.audio.preload = 'auto';
+      rv.audio = new Audio(); rv.audio.preload = 'auto'; applyRate(rv.audio);
       try { rv.audio.playsInline = true;
             rv.audio.setAttribute('playsinline','');
             rv.audio.setAttribute('webkit-playsinline',''); } catch (e) {}
@@ -148,7 +162,7 @@
   function wdClear() { if (rv.wd) { clearTimeout(rv.wd); rv.wd = null; } }
   function wdArm(fn, ms) { wdClear(); rv.wd = setTimeout(function () { rv.wd = null; fn(); }, ms); }
   function fetchPiece(piece, quick) {
-    var key = voiceName() + '|' + rateAttr() + '|' + piece;
+    var key = voiceName() + '|+0%|' + piece;   /* sp1222 */
     if (rv.cache[key]) return Promise.resolve(rv.cache[key]);
     return new Promise(function (res, rej) {
       cacheGet(key, function (blob) {
@@ -159,7 +173,7 @@
           var to = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, quick ? 6000 : 15000) : null;
           return fetch(EP, { method:'POST', headers:{ 'Content-Type':'application/json' },
             signal: ctrl ? ctrl.signal : undefined,
-            body: JSON.stringify({ voice: vn, rate: rateAttr(),
+            body: JSON.stringify({ voice: vn, rate: '+0%',
                                    sil:140, silc:140, sile:260, text: piece }) })
             .then(function (r) { if (!r.ok) throw new Error('TTS ' + r.status); return r.blob(); })
             .then(function (b) { if (to) clearTimeout(to); return b; }, function (e) { if (to) clearTimeout(to); throw e; });
@@ -221,13 +235,13 @@
       fetchPiece(rv.queue[i], i === 0 || rvFailed).then(function (url) {
         if (my !== rv.token || rv.idx !== i) return;
         rvFailed = false;
-        a.onended = null; a.onerror = null; a.ontimeupdate = null; a.src = url;
+        a.onended = null; a.onerror = null; a.ontimeupdate = null; applyRate(a); a.src = url;
         a.ontimeupdate = function () {
           if (my !== rv.token || rv.idx !== i) return;
           var d = a.duration;
-          if (d && isFinite(d) && d > 0) wdArm(function () { if (my === rv.token && rv.idx === i) playAt(i + 1); }, Math.max(3000, (d - a.currentTime) * 1000 + 5000));
+          if (d && isFinite(d) && d > 0) wdArm(function () { if (my === rv.token && rv.idx === i) playAt(i + 1); }, Math.max(3000, (d - a.currentTime) * 1000 / (a.playbackRate || 1) + 5000));
         };
-        wdArm(function () { if (my === rv.token && rv.idx === i) playAt(i + 1); }, Math.min(120000, Math.max(15000, rv.queue[i].length * 480 + 10000)));
+        wdArm(function () { if (my === rv.token && rv.idx === i) playAt(i + 1); }, Math.min(120000, Math.max(15000, rv.queue[i].length * 480 / (a.playbackRate || 1) + 10000)));
         a.onended = function () { wdClear(); a.ontimeupdate = null; if (my === rv.token) playAt(i + 1); };
         a.onerror = function () { fallbackChunk(rv.queue[i], function () { if (my === rv.token) playAt(i + 1); }); };
         var p = a.play();
@@ -283,6 +297,8 @@
   /* gx1103：切到背景或鎖定畫面時不再中斷朗讀（真人語音是 <audio>，可以在背景繼續播） */
 
   /* ---- 設定頁：真人語音開關與聲音選擇 ---- */
+  /* sp1222：設定裡改語速 → 立刻套到播放中的元素 */
+  (function () { var _sr = ACTS.setRate; if (typeof _sr === 'function') ACTS.setRate = function () { var r = _sr.apply(this, arguments); rateSync(); return r; }; })();
   ACTS.setRealVoice = function (d) { LS.set('rvOn', d.v === '1'); TTS.stop(); refreshSheet(); };
   ACTS.setRvVoice = function (d) { LS.set('rvVoice_' + lang(), d.v); TTS.stop(); refreshSheet(); };
   ACTS.tryRvVoice = function () {
@@ -298,7 +314,7 @@
     if (box) box.innerHTML = '<b>檢查中…</b>';
     var t0 = Date.now();
     fetch(EP, { method:'POST', headers:{ 'Content-Type':'application/json' },
-      body: JSON.stringify({ voice: voiceName(), rate: rateAttr(),
+      body: JSON.stringify({ voice: voiceName(), rate: '+0%',
                              sil:140, silc:140, sile:260, text:'主耶穌愛你' }) })
       .then(function (r) {
         var ct = r.headers.get('content-type') || '(無)';
