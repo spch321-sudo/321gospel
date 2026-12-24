@@ -39,6 +39,7 @@
     var saved = LS.get('rvVoice_' + lang(), '');
     var L = list();
     for (var i = 0; i < L.length; i++) if (L[i].k === saved) return saved;
+    for (var j = 0; j < L.length; j++) if (L[j].k === 'xiaochen') return 'xiaochen';   /* 預設朗讀聲音：曉辰 */
     return L[0].k;
   }
   function voiceName() {
