@@ -1285,7 +1285,7 @@ ACTS.cardShare = async () => {
   const f = b ? new File([b], '321金句.png', { type: 'image/png' }) : null;
   try {
     if (f && navigator.canShare && navigator.canShare({ files: [f] })) {
-      await navigator.share({ files: [f], text: `${v.text}（${v.ref}）` });
+      await navigator.share({ files: [f] });
     } else if (navigator.share) {
       await navigator.share({ text: `${v.text}（${v.ref}）\n— 321 福音同行` });
     } else {

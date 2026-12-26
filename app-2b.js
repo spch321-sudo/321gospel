@@ -1045,7 +1045,7 @@ ACTS.gcShareVideo = async function () {
   var f = new File([va.vidBlob], vidName(), { type: va.vidBlob.type });
   try {
     if (navigator.canShare && navigator.canShare({ files: [f] })) {
-      await navigator.share({ files: [f], title: '321福音同行' });
+      await navigator.share({ files: [f] });
       return;
     }
   } catch (e) { if (e && e.name === 'AbortError') return; }
@@ -1067,11 +1067,11 @@ ACTS.gcShareAll = async function () {
     if (gc.lastURL) files.push(new File([dataToBlob(gc.lastURL)], '321福音卡片.png', { type: 'image/png' }));
     files.push(new File([va.mixBlob], audioName(), { type: 'audio/wav' }));
     if (navigator.canShare && navigator.canShare({ files: files })) {
-      await navigator.share({ files: files, title: '321福音同行', text: c.b });
+      await navigator.share({ files: files, text: c.b });
       return;
     }
     if (navigator.canShare && navigator.canShare({ files: [files[files.length - 1]] })) {
-      await navigator.share({ files: [files[files.length - 1]], title: audioName().replace('.wav', '') });
+      await navigator.share({ files: [files[files.length - 1]] });
       toast('語音已分享，圖片請再分享一次');
       return;
     }
@@ -1394,7 +1394,7 @@ ACTS.gcShare = async function () {
   try {
     var f = new File([dataToBlob(gc.lastURL)], '321福音卡片.png', { type: 'image/png' });
     if (navigator.canShare && navigator.canShare({ files: [f] })) {
-      await navigator.share({ files: [f], title: '321福音同行' });
+      await navigator.share({ files: [f] });
       return;
     }
     if (navigator.share) {
